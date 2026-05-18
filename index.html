@@ -69,12 +69,13 @@
   <h1>PAC-MAN</h1>
   <div id="hud">
     <div>SCORE: <span id="score">0</span></div>
+    <div>HIGH: <span id="highscore">0</span></div>
     <div>LIVES: <span id="lives">3</span></div>
     <div>LEVEL: <span id="level">1</span></div>
   </div>
   <canvas id="game" width="448" height="496"></canvas>
   <div id="message"></div>
-  <div id="controls">Pijltjestoetsen of WASD om te bewegen &middot; P = pauze &middot; R = restart</div>
+  <div id="controls">Pijltjestoetsen of WASD &middot; P = pauze &middot; R = restart &middot; M = mute</div>
 
 <script>
 (() => {
@@ -127,7 +128,91 @@
   const scoreEl = document.getElementById('score');
   const livesEl = document.getElementById('lives');
   const levelEl = document.getElementById('level');
+  const highEl = document.getElementById('highscore');
   const msgEl = document.getElementById('message');
+
+  // ---------- High score (localStorage) ----------
+  const HS_KEY = 'pacman_highscore_v1';
+  let highScore = 0;
+  try {
+    const stored = localStorage.getItem(HS_KEY);
+    if (stored !== null) highScore = parseInt(stored, 10) || 0;
+  } catch (_) { /* localStorage may be blocked */ }
+
+  function saveHighScore() {
+    try { localStorage.setItem(HS_KEY, String(highScore)); } catch (_) {}
+  }
+
+  // ---------- Sound engine (Web Audio API, no external files) ----------
+  const sfx = {
+    ctx: null,
+    muted: false,
+    ensure() {
+      if (!this.ctx) {
+        try {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          this.ctx = new AC();
+        } catch (_) { this.ctx = null; }
+      }
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    },
+    tone(freq, duration, type = 'square', gain = 0.12, freqEnd = null) {
+      if (this.muted || !this.ctx) return;
+      const t0 = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t0);
+      if (freqEnd !== null) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(freqEnd, 1), t0 + duration);
+      }
+      g.gain.setValueAtTime(gain, t0);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + duration);
+      osc.connect(g).connect(this.ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + duration + 0.02);
+    },
+    chompToggle: 0,
+    chomp() {
+      this.chompToggle ^= 1;
+      this.tone(this.chompToggle ? 520 : 380, 0.06, 'square', 0.06);
+    },
+    powerPellet() {
+      this.tone(660, 0.12, 'square', 0.1);
+      setTimeout(() => this.tone(880, 0.18, 'square', 0.1), 100);
+    },
+    eatGhost() {
+      this.tone(200, 0.08, 'sawtooth', 0.15, 80);
+      setTimeout(() => this.tone(400, 0.12, 'sawtooth', 0.15, 1200), 80);
+    },
+    eatFruit() {
+      this.tone(880, 0.08, 'triangle', 0.12);
+      setTimeout(() => this.tone(1320, 0.12, 'triangle', 0.12), 60);
+      setTimeout(() => this.tone(1760, 0.16, 'triangle', 0.12), 140);
+    },
+    death() {
+      const seq = [600, 540, 480, 420, 360, 300, 240, 180, 120];
+      seq.forEach((f, i) => setTimeout(() => this.tone(f, 0.16, 'sawtooth', 0.15), i * 110));
+    },
+    levelClear() {
+      [523, 659, 784, 1046].forEach((f, i) =>
+        setTimeout(() => this.tone(f, 0.18, 'square', 0.12), i * 130));
+    },
+    gameOver() {
+      [392, 330, 262, 196].forEach((f, i) =>
+        setTimeout(() => this.tone(f, 0.3, 'triangle', 0.15), i * 220));
+    },
+    extraLife() {
+      [784, 988, 1175, 1568].forEach((f, i) =>
+        setTimeout(() => this.tone(f, 0.1, 'square', 0.12), i * 80));
+    },
+    start() {
+      [523, 659, 784].forEach((f, i) =>
+        setTimeout(() => this.tone(f, 0.1, 'square', 0.1), i * 100));
+    },
+  };
 
   // Build a mutable grid (so pellets can be eaten)
   let grid = [];
@@ -140,11 +225,196 @@
   let lives = 3;
   let level = 1;
   let pelletsLeft = 0;
+  let totalPellets = 0;
   let paused = false;
   let gameOver = false;
   let won = false;
   let frightTimer = 0;     // frames remaining of frightened mode
   let lastTime = 0;
+  let extraLifeAwarded = false;
+
+  // ---------- Bonus fruit ----------
+  // Classic Pac-Man fruit by level
+  const FRUITS = [
+    { name: 'cherry',     color: '#ff0000', stem: '#3a8030', points: 100 },
+    { name: 'strawberry', color: '#ff3070', stem: '#3a8030', points: 300 },
+    { name: 'orange',     color: '#ff9020', stem: '#3a8030', points: 500 },
+    { name: 'apple',      color: '#dd1c1c', stem: '#3a8030', points: 700 },
+    { name: 'melon',      color: '#7ed957', stem: '#3a8030', points: 1000 },
+    { name: 'galaxian',   color: '#33aaff', stem: '#ffcc00', points: 2000 },
+    { name: 'bell',       color: '#ffcc00', stem: '#ff8800', points: 3000 },
+    { name: 'key',        color: '#ffcc00', stem: '#aa8800', points: 5000 },
+  ];
+  function fruitForLevel(lvl) {
+    return FRUITS[Math.min(lvl - 1, FRUITS.length - 1)];
+  }
+
+  const fruit = {
+    active: false,
+    timer: 0,
+    appearancesThisLevel: 0,
+    // Spawns at the classic position: just below the ghost pen
+    col: 13.5,
+    row: 17,
+    points: 0,
+    spec: null,
+    spawn() {
+      this.active = true;
+      this.timer = 60 * 10; // visible for ~10 seconds
+      this.spec = fruitForLevel(level);
+      this.points = this.spec.points;
+      this.appearancesThisLevel++;
+    },
+    clear() {
+      this.active = false;
+      this.timer = 0;
+    },
+    update(pac) {
+      if (!this.active) return;
+      this.timer--;
+      if (this.timer <= 0) { this.clear(); return; }
+      // Collision with pac
+      const fx = this.col * TILE + TILE / 2;
+      const fy = this.row * TILE + TILE / 2;
+      const dx = fx - pac.x;
+      const dy = fy - pac.y;
+      if (dx * dx + dy * dy < (TILE * 0.6) ** 2) {
+        addScore(this.points);
+        sfx.eatFruit();
+        msgEl.textContent = `+${this.points} ${this.spec.name.toUpperCase()}!`;
+        setTimeout(() => { if (msgEl.textContent.startsWith('+')) msgEl.textContent = ''; }, 1500);
+        this.clear();
+      }
+    },
+    draw() {
+      if (!this.active) return;
+      // Blink in last 2 seconds
+      if (this.timer < 120 && Math.floor(this.timer / 8) % 2 === 0) return;
+      const x = this.col * TILE;
+      const y = this.row * TILE;
+      drawFruit(this.spec, x + TILE / 2, y + TILE / 2);
+    },
+  };
+
+  function drawFruit(spec, cx, cy) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const r = TILE * 0.42;
+    if (spec.name === 'cherry') {
+      ctx.fillStyle = spec.color;
+      ctx.beginPath();
+      ctx.arc(-3, 3, r * 0.55, 0, Math.PI * 2);
+      ctx.arc(4, 4, r * 0.55, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = spec.stem;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(-3, 3); ctx.quadraticCurveTo(0, -6, 6, -7);
+      ctx.moveTo(4, 4);  ctx.quadraticCurveTo(4, -3, 6, -7);
+      ctx.stroke();
+    } else if (spec.name === 'strawberry') {
+      ctx.fillStyle = spec.color;
+      ctx.beginPath();
+      ctx.moveTo(0, r);
+      ctx.quadraticCurveTo(r, r * 0.4, r * 0.8, -r * 0.2);
+      ctx.quadraticCurveTo(0, -r * 0.6, -r * 0.8, -r * 0.2);
+      ctx.quadraticCurveTo(-r, r * 0.4, 0, r);
+      ctx.fill();
+      ctx.fillStyle = '#ffeb00';
+      [[-2,1],[2,2],[0,4],[-3,5],[3,5]].forEach(([x,y]) => ctx.fillRect(x, y, 1.5, 1.5));
+      ctx.fillStyle = spec.stem;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.8, -r * 0.2);
+      ctx.lineTo(0, -r * 0.7);
+      ctx.lineTo(r * 0.8, -r * 0.2);
+      ctx.lineTo(r * 0.3, -r * 0.4);
+      ctx.lineTo(0, -r * 0.2);
+      ctx.lineTo(-r * 0.3, -r * 0.4);
+      ctx.closePath();
+      ctx.fill();
+    } else if (spec.name === 'apple') {
+      ctx.fillStyle = spec.color;
+      ctx.beginPath();
+      ctx.arc(-3, 1, r * 0.65, 0, Math.PI * 2);
+      ctx.arc(3, 1, r * 0.65, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = spec.stem;
+      ctx.fillRect(-1, -r, 2, 4);
+    } else if (spec.name === 'orange') {
+      ctx.fillStyle = spec.color;
+      ctx.beginPath();
+      ctx.arc(0, 1, r * 0.85, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = spec.stem;
+      ctx.fillRect(-1, -r, 2, 3);
+    } else if (spec.name === 'melon') {
+      ctx.fillStyle = spec.color;
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.9, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#206020';
+      ctx.lineWidth = 1;
+      for (let i = -2; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(i * 2, -r * 0.85);
+        ctx.lineTo(i * 2, r * 0.85);
+        ctx.stroke();
+      }
+    } else if (spec.name === 'galaxian') {
+      ctx.fillStyle = spec.color;
+      ctx.beginPath();
+      ctx.moveTo(0, -r);
+      ctx.lineTo(r * 0.7, r * 0.6);
+      ctx.lineTo(0, r * 0.2);
+      ctx.lineTo(-r * 0.7, r * 0.6);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = spec.stem;
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.2, 2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (spec.name === 'bell') {
+      ctx.fillStyle = spec.color;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.8, r * 0.4);
+      ctx.lineTo(-r * 0.6, -r * 0.5);
+      ctx.quadraticCurveTo(0, -r, r * 0.6, -r * 0.5);
+      ctx.lineTo(r * 0.8, r * 0.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#000';
+      ctx.fillRect(-1, r * 0.4, 2, 3);
+    } else if (spec.name === 'key') {
+      ctx.fillStyle = spec.color;
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.4, r * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#000';
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.4, r * 0.18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = spec.color;
+      ctx.fillRect(-1, -r * 0.1, 2, r * 0.9);
+      ctx.fillRect(-1, r * 0.4, 4, 2);
+      ctx.fillRect(-1, r * 0.65, 3, 2);
+    }
+    ctx.restore();
+  }
+
+  function addScore(pts) {
+    const before = score;
+    score += pts;
+    // Extra life at 10000
+    if (!extraLifeAwarded && before < 10000 && score >= 10000) {
+      lives++;
+      extraLifeAwarded = true;
+      sfx.extraLife();
+    }
+    if (score > highScore) {
+      highScore = score;
+      saveHighScore();
+    }
+  }
 
   const DIRS = {
     LEFT:  { x: -1, y: 0 },
@@ -248,14 +518,18 @@
         const cell = grid[r][c];
         if (cell === 2) {
           grid[r][c] = 0;
-          score += 10;
+          addScore(10);
           pelletsLeft--;
+          sfx.chomp();
+          checkFruitSpawn();
         } else if (cell === 3) {
           grid[r][c] = 0;
-          score += 50;
+          addScore(50);
           pelletsLeft--;
+          sfx.powerPellet();
           frightTimer = 60 * 7; // ~7 seconds at 60fps
           ghosts.forEach(g => { if (!g.eaten) g.frightened = true; g.reverse(); });
+          checkFruitSpawn();
         }
       }
 
@@ -543,6 +817,9 @@
         if (grid[r][c] === 2 || grid[r][c] === 3) pelletsLeft++;
       }
     }
+    totalPellets = pelletsLeft;
+    fruit.clear();
+    fruit.appearancesThisLevel = 0;
     pac = new Pacman(13, 23);
     pac.dir = DIRS.NONE;
     ghosts = [
@@ -558,6 +835,16 @@
     ghosts[0].dir = DIRS.LEFT;
     frightTimer = 0;
     msgEl.textContent = '';
+  }
+
+  // Fruit appears at 70 and 170 pellets eaten (classic Pac-Man behavior)
+  function checkFruitSpawn() {
+    const eaten = totalPellets - pelletsLeft;
+    if (fruit.appearancesThisLevel === 0 && eaten >= 70) {
+      fruit.spawn();
+    } else if (fruit.appearancesThisLevel === 1 && eaten >= 170) {
+      fruit.spawn();
+    }
   }
 
   function resetPositions() {
@@ -582,7 +869,9 @@
     level = 1;
     gameOver = false;
     won = false;
+    extraLifeAwarded = false;
     init();
+    sfx.start();
   }
 
   function nextLevel() {
@@ -634,6 +923,7 @@
     scoreEl.textContent = score;
     livesEl.textContent = lives;
     levelEl.textContent = level;
+    highEl.textContent = highScore;
   }
 
   // ---------- Main loop ----------
@@ -647,6 +937,7 @@
         if (lives <= 0) {
           gameOver = true;
           msgEl.textContent = 'GAME OVER — Druk op R om opnieuw te starten';
+          sfx.gameOver();
         } else {
           resetPositions();
         }
@@ -656,6 +947,7 @@
 
     pac.update();
     ghosts.forEach(g => g.update(pac));
+    fruit.update(pac);
 
     // Frightened timer
     if (frightTimer > 0) {
@@ -674,10 +966,12 @@
         if (g.frightened) {
           g.eaten = true;
           g.frightened = false;
-          score += 200;
+          addScore(200);
+          sfx.eatGhost();
         } else {
           pac.dying = true;
           pac.deathTimer = 0;
+          sfx.death();
           break;
         }
       }
@@ -687,6 +981,7 @@
     if (pelletsLeft <= 0) {
       won = true;
       msgEl.textContent = 'JE HEBT GEWONNEN! Druk op N voor volgend level of R voor opnieuw';
+      sfx.levelClear();
     }
   }
 
@@ -694,6 +989,7 @@
     ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     drawMaze();
+    fruit.draw();
     ghosts.forEach(g => g.draw());
     pac.draw();
     drawHUD();
@@ -727,6 +1023,7 @@
 
   // ---------- Input ----------
   window.addEventListener('keydown', (e) => {
+    sfx.ensure(); // unlock audio on first interaction
     const k = e.key.toLowerCase();
     if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase ? e.key.toLowerCase() : '')) {
       e.preventDefault();
@@ -737,8 +1034,20 @@
     else if (k === 'arrowdown' || k === 's') pac.nextDir = DIRS.DOWN;
     else if (k === 'p') paused = !paused;
     else if (k === 'r') fullRestart();
+    else if (k === 'm') {
+      sfx.muted = !sfx.muted;
+      msgEl.textContent = sfx.muted ? 'GELUID UIT' : 'GELUID AAN';
+      setTimeout(() => {
+        if (msgEl.textContent === 'GELUID UIT' || msgEl.textContent === 'GELUID AAN') {
+          msgEl.textContent = '';
+        }
+      }, 1000);
+    }
     else if (k === 'n' && won) { won = false; nextLevel(); }
   }, { passive: false });
+
+  // Also unlock audio on click/touch
+  window.addEventListener('pointerdown', () => sfx.ensure(), { once: false });
 
   // Prevent page scroll on arrow keys
   window.addEventListener('keydown', (e) => {
